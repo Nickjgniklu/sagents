@@ -22,6 +22,7 @@ defmodule Sagents.Middleware.SummarizationTest do
       assert config.messages_to_keep == 6
       assert is_function(config.token_counter, 1)
       assert is_binary(config.summary_prompt)
+      assert config.callbacks == []
     end
 
     test "accepts custom configuration" do
@@ -354,6 +355,39 @@ defmodule Sagents.Middleware.SummarizationTest do
              } = summary_assistant
 
       refute Sagents.UserRequest.final_answer?(summary_assistant)
+    end
+
+    test "runs the summarizer chain with the configured callbacks", %{agent_id: agent_id} do
+      stub(ChatOpenAI, :call, fn _model, _messages, _tools ->
+        {:ok, [Message.new_assistant!("Summary of the earlier conversation")]}
+      end)
+
+      test_pid = self()
+
+      {:ok, config} =
+        summarizing_config(
+          messages_to_keep: 2,
+          callbacks: [
+            %{
+              on_message_processed: fn chain, message ->
+                send(test_pid, {:processed, chain, message})
+              end
+            }
+          ]
+        )
+
+      state = State.new!(%{agent_id: agent_id, messages: over_threshold_conversation()})
+
+      assert {:ok, %State{}} = Summarization.before_model(state, config)
+
+      # The handler sees the summarizer's own request and response.
+      assert_received {:processed, chain, %Message{role: :assistant} = response}
+
+      assert ContentPart.parts_to_string(response.content) ==
+               "Summary of the earlier conversation"
+
+      assert [%Message{role: :system}, %Message{role: :user}, ^response] = chain.messages
+      refute_received {:processed, _chain, _message}
     end
 
     test "keeps every message when the summarizing LLM fails", %{agent_id: agent_id} do
