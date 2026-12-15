@@ -55,8 +55,11 @@ defmodule Sagents.DrainTest do
       end)
 
       {agent_id, pid} = start_agent()
+      assert {:ok, ^pid, _ref} = AgentServer.subscribe(agent_id)
+      assert_receive {:agent, {:status_changed, :idle, nil}}
       assert :ok = AgentServer.execute(agent_id)
       assert_receive {:executing, execution}
+      assert_receive {:agent, {:status_changed, :running, nil}}
       assert :ok = AgentServer.add_message(agent_id, Message.new_user!("Follow up"))
 
       # An asynchronous call lets this process control the tool while the
@@ -80,6 +83,7 @@ defmodule Sagents.DrainTest do
 
       status = %{completed: :idle, interrupted: :interrupted, error: :error}[outcome]
       assert AgentServer.get_status(agent_id) == status
+      assert_receive {:agent, {:status_changed, ^status, _}}
       assert {:error, :draining} = AgentServer.execute(agent_id)
       assert {:error, :draining} = AgentServer.resume(agent_id, %{})
 
@@ -98,7 +102,15 @@ defmodule Sagents.DrainTest do
       assert snapshot["pending_message"] != nil
 
       # Persisted follow-up survives a fresh process; draining never executes it.
+      monitor = Process.monitor(pid)
       stop_supervised!({AgentServer, agent_id})
+      assert_receive {:DOWN, ^monitor, :process, ^pid, :shutdown}
+      assert_receive {:agent, {:agent_shutdown, %{status: ^status}}}
+      assert {:on_shutdown, final_snapshot} = List.last(TestStoredPersistence.writes(agent_id))
+
+      assert Map.take(final_snapshot, ["state", "pending_message"]) ==
+               Map.take(snapshot, ["state", "pending_message"])
+
       Drain.reset()
 
       if outcome == :completed do
