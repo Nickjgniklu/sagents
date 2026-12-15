@@ -228,11 +228,35 @@ defmodule MyApp.Drain do
   def terminate(_reason, delay) do
     :persistent_term.put(@flag, true)
     Logger.info("draining: readiness is now false, waiting #{delay}ms before shutdown")
-    Process.sleep(delay)
+
+    if delay > 0 do
+      deadline = System.monotonic_time(:millisecond) + delay
+
+      case Sagents.Drain.drain(delay) do
+        :ok -> :ok
+        {:error, reason} -> Logger.warning("Agent drain incomplete: #{inspect(reason)}")
+      end
+
+      Process.sleep(max(deadline - System.monotonic_time(:millisecond), 0))
+    end
+
     :ok
   end
 end
 ```
+
+`Sagents.Drain.drain/1` closes local agent admission and waits for existing
+executions using one shared deadline. AgentServers remain in their normal
+receive loops: output messages, interrupts, errors and completion records
+follow the same persistence paths as an ordinary run. Queued follow-ups stay
+in the snapshot instead of starting another execution. Other nodes are not
+drained, and active child tools can finish their work.
+
+The agent wait shares the load-balancer delay; it does not add another delay.
+If a run exceeds it, the call returns `{:error, :timeout}` and supervision
+proceeds with the existing best-effort termination fallback. This is graceful
+draining, not crash-proof delivery. Keep the registry, Repo and PubSub alive
+through this window, and retain enough platform grace for the fallback.
 
 Two details that are easy to get wrong and hard to notice:
 

@@ -107,6 +107,8 @@ defmodule Sagents.Supervisor do
 
   @impl true
   def init(_opts) do
+    Sagents.Drain.reset()
+
     # Validate Horde configuration early (raises on invalid config)
     Sagents.Horde.ClusterConfig.validate!()
 

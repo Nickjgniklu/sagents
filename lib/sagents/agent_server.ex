@@ -344,6 +344,8 @@ defmodule Sagents.AgentServer do
       :last_presence_activity_at,
       :shutdown_delay,
       :task,
+      # nil accepts work; a list holds callers awaiting graceful drain.
+      :draining,
       :middleware_registry,
       :presence_config,
       :conversation_id,
@@ -437,6 +439,7 @@ defmodule Sagents.AgentServer do
             last_presence_activity_at: integer() | nil,
             shutdown_delay: pos_integer() | nil,
             task: Task.t() | nil,
+            draining: [GenServer.from()] | nil,
             middleware_registry: %{(atom() | String.t()) => MiddlewareEntry.t()},
             presence_config:
               %{
@@ -1815,6 +1818,14 @@ defmodule Sagents.AgentServer do
 
   @impl true
   def init(opts) do
+    if Sagents.Drain.draining?() do
+      {:stop, :draining}
+    else
+      init_accepting(opts)
+    end
+  end
+
+  defp init_accepting(opts) do
     # Trap exits to ensure terminate/2 is called for graceful shutdown
     Process.flag(:trap_exit, true)
 
@@ -2314,6 +2325,27 @@ defmodule Sagents.AgentServer do
     subscribe_to_presence_topic(server_state)
 
     {:noreply, server_state}
+  end
+
+  @impl true
+  def handle_call(:drain, from, server_state) do
+    server_state = %{server_state | draining: [from | server_state.draining || []]}
+    finish_drain({:noreply, server_state})
+  end
+
+  # Reads and output delivery stay live. Do not mutate a pending action or
+  # accept work that would need a new execution on this node.
+  def handle_call(request, _from, %ServerState{draining: draining} = server_state)
+      when not is_nil(draining) and
+             (request in [:execute, :cancel, :reset, :dismiss_interrupt] or
+                (is_tuple(request) and
+                   elem(request, 0) in [
+                     :resume,
+                     :add_message,
+                     :restore_state,
+                     :update_agent_and_state
+                   ])) do
+    {:reply, {:error, :draining}, server_state}
   end
 
   @impl true
@@ -2885,7 +2917,7 @@ defmodule Sagents.AgentServer do
     if server_state.status == :cancelled do
       {:noreply, %{server_state | task: nil}}
     else
-      handle_execution_result(result, server_state)
+      result |> handle_execution_result(server_state) |> finish_drain()
     end
   end
 
@@ -2897,7 +2929,7 @@ defmodule Sagents.AgentServer do
         {:noreply, %{server_state | publisher: new_pub}}
 
       :no_match ->
-        handle_task_down(reason, server_state)
+        reason |> handle_task_down(server_state) |> finish_drain()
     end
   end
 
@@ -2941,7 +2973,7 @@ defmodule Sagents.AgentServer do
         if server_state.status in [:error, :cancelled] do
           {:noreply, server_state}
         else
-          handle_task_down(reason, server_state)
+          reason |> handle_task_down(server_state) |> finish_drain()
         end
 
       _other ->
@@ -4581,6 +4613,11 @@ defmodule Sagents.AgentServer do
   # installed. Returns {:drained, server_state} when a follow-up run was
   # started, {:idle, server_state} when the caller should take the ordinary
   # completion path.
+  defp drain_pending_message(%ServerState{draining: draining} = server_state)
+       when not is_nil(draining) do
+    {:idle, server_state}
+  end
+
   defp drain_pending_message(%ServerState{pending_message: nil} = server_state) do
     {:idle, server_state}
   end
@@ -4651,6 +4688,19 @@ defmodule Sagents.AgentServer do
        })}
     end
   end
+
+  # Reply only after normal finalization has saved display rows and state.
+  # Do not stop here: the host still needs its load-balancer drain window,
+  # and callbacks from other producers may still be arriving.
+  defp finish_drain(
+         {:noreply, %ServerState{task: nil, draining: [_caller | _rest]} = server_state}
+       ) do
+    server_state = maybe_persist_state(server_state, :on_shutdown)
+    Enum.each(server_state.draining, &GenServer.reply(&1, :ok))
+    {:noreply, %{server_state | draining: []}}
+  end
+
+  defp finish_drain(result), do: result
 
   # Start an async agent run. Extracted from handle_call(:execute, ...) so the
   # drain can start a run without going back through the call, which it cannot
