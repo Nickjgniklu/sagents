@@ -327,6 +327,7 @@ defmodule Sagents.AgentServer do
   defmodule ServerState do
     @moduledoc false
     defstruct [
+      :server_pid,
       :agent,
       :state,
       :status,
@@ -424,6 +425,7 @@ defmodule Sagents.AgentServer do
     ]
 
     @type t :: %__MODULE__{
+            server_pid: pid(),
             agent: Agent.t(),
             state: State.t(),
             status: :idle | :running | :interrupted | :cancelled | :error,
@@ -1126,6 +1128,52 @@ defmodule Sagents.AgentServer do
   @spec cancel(String.t()) :: :ok | {:error, term()}
   def cancel(agent_id) do
     safe_call(agent_id, :cancel)
+  end
+
+  @doc """
+  Cancels only the active user request identified by `submit_request/3`.
+
+  The opaque identity names both the server incarnation and user request. The
+  comparison and cancellation serialize with submissions and queue handoff.
+  A queued, completed, or superseded request returns `{:error, :not_active}`;
+  it never cancels whichever request happens to be running instead.
+  """
+  @spec cancel_request({pid(), non_neg_integer()}) :: :ok | {:error, term()}
+  def cancel_request({pid, seq}) when is_pid(pid) and is_integer(seq) do
+    GenServer.call(pid, {:cancel_request, seq}, 15_000)
+  catch
+    :exit, {:noproc, _call} -> {:error, :not_running}
+    :exit, _reason -> {:error, :unavailable}
+  end
+
+  @doc """
+  Subscribes to main events as `{:agent_request, request_id, event}`.
+
+  `request_id` has the same shape as `submit_request/3` returns. Task callbacks
+  retain the identity of their originating request, even when delivered late.
+  Existing `subscribe/3` envelopes are unchanged. This uses the separate
+  `:requests` channel; unsubscribe with `unsubscribe(agent_id, channel: :requests)`.
+  """
+  @spec subscribe_request_events(String.t(), pid() | nil) ::
+          {:ok, pid(), reference()} | {:error, term()}
+  def subscribe_request_events(agent_id, subscriber_pid \\ nil) do
+    subscribe(agent_id, [channel: :requests], subscriber_pid)
+  end
+
+  @doc """
+  Accepts a user message and returns `{:ok, request_id}` atomically.
+
+  Takes the same options as `add_message/3`. If work is running, the identity
+  belongs to the queued human request, not the running request. Queued human
+  messages merge into one user request, as they do with `add_message/3`, and
+  therefore share an identity. Otherwise execution starts before replying.
+  `queue: false` returns `{:error, :busy}` instead of joining running or queued
+  work, for callers that need exclusive ownership of their request.
+  """
+  @spec submit_request(String.t(), LangChain.Message.t(), keyword()) ::
+          {:ok, {pid(), non_neg_integer()}} | {:error, term()}
+  def submit_request(agent_id, %LangChain.Message{role: :user} = message, opts \\ []) do
+    safe_call(agent_id, {:submit_request, message, opts})
   end
 
   @doc """
@@ -2012,10 +2060,11 @@ defmodule Sagents.AgentServer do
     initial_subscribers = Keyword.get(opts, :initial_subscribers, [])
 
     publisher_state =
-      Publisher.State.new([:main, :debug])
+      Publisher.State.new([:main, :debug, :requests])
       |> Publisher.State.seed(initial_subscribers, agent.agent_id)
 
     server_state = %ServerState{
+      server_pid: self(),
       agent: updated_agent,
       state: state,
       status: boot_status,
@@ -2489,6 +2538,30 @@ defmodule Sagents.AgentServer do
   @impl true
   def handle_call(:get_agent, _from, server_state) do
     {:reply, {:ok, server_state.agent}, server_state}
+  end
+
+  @impl true
+  def handle_call({:submit_request, message, opts}, from, server_state)
+      when server_state.status == :running or not is_nil(server_state.pending_message) do
+    if Keyword.get(opts, :queue, true) do
+      submit_request_message(message, opts, from, server_state)
+    else
+      {:reply, {:error, :busy}, server_state}
+    end
+  end
+
+  @impl true
+  def handle_call({:submit_request, message, opts}, from, server_state) do
+    submit_request_message(message, opts, from, server_state)
+  end
+
+  @impl true
+  def handle_call({:cancel_request, seq}, from, server_state) do
+    if server_state.status == :running and server_state.state.user_request_seq == seq do
+      handle_call(:cancel, from, server_state)
+    else
+      {:reply, {:error, :not_active}, server_state}
+    end
   end
 
   # Backwards-compatible 2-tuple form. The internal protocol gained an options
@@ -4580,6 +4653,22 @@ defmodule Sagents.AgentServer do
     end
   end
 
+  defp submit_request_message(message, opts, from, server_state) do
+    # Compute before accepting: a queued request has not become current yet.
+    seq = human_user_request_seq(server_state)
+
+    case handle_call({:add_message, message, opts}, from, server_state) do
+      {:reply, :queued, updated} ->
+        {:reply, {:ok, {server_state.server_pid, seq}}, updated}
+
+      {:reply, :ok, updated} ->
+        {:reply, {:ok, {server_state.server_pid, seq}}, start_execution(updated)}
+
+      {:reply, {:error, _reason}, _updated} = error ->
+        error
+    end
+  end
+
   # The user request a human message belongs to. Normally the next number. When
   # the queue already holds a human message that claimed the next number (typed
   # during a run, or held after an error), this message joins it: the two are
@@ -5013,6 +5102,7 @@ defmodule Sagents.AgentServer do
       &main_envelope(&1, event)
     )
 
+    Publisher.broadcast(server_state.publisher, :requests, request_envelope(server_state, event))
     :ok
   end
 
@@ -5042,6 +5132,9 @@ defmodule Sagents.AgentServer do
     :ok
   end
 
+  defp request_envelope(server_state, event),
+    do: {:agent_request, {server_state.server_pid, server_state.state.user_request_seq}, event}
+
   defp main_envelope(event), do: {:agent, event}
   defp main_envelope(tag, event), do: {:agent, tag, event}
   defp debug_envelope(event), do: {:agent, {:debug, event}}
@@ -5061,6 +5154,18 @@ defmodule Sagents.AgentServer do
       subscriber_pid,
       {:status_changed, server_state.status, server_state.interrupt_data},
       Publisher.State.tag_for(server_state.publisher, :main, subscriber_pid)
+    )
+
+    server_state
+  end
+
+  def on_subscribed(:requests, subscriber_pid, %ServerState{} = server_state) do
+    send(
+      subscriber_pid,
+      request_envelope(
+        server_state,
+        {:status_changed, server_state.status, server_state.interrupt_data}
+      )
     )
 
     server_state
